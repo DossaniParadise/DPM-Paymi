@@ -1705,9 +1705,15 @@ const commentService = {
     });
     // Denormalize onto the invoice doc so notification counts are computable
     // from a single document read (the repair app reads these over REST).
+    // byIds = every identity the author holds, so FixMi can tell "my own
+    // comment" without re-deriving PayMi's identity rules (the VP signs under
+    // several ids; checking `by` alone counted his own comments as unread).
+    const byIds = identityIdsFor(author);
     const log = [...((inv && inv.commentLog) || []),
-      { ts, by: author.id, text: String(text).trim().slice(0, 500) }];
+      { ts, by: author.id, byIds, text: String(text).trim().slice(0, 500) }];
     await invoiceService.update(invoiceId, { commentLog: log, lastCommentAt: ts });
+    // Posting in a thread means you've read it.
+    byIds.forEach(id => this.markRead(invoiceId, id).catch(() => {}));
   },
 
   async markRead(invoiceId, userId) {
@@ -3230,21 +3236,52 @@ function NewInvoice({ stores, users, currentUser, knownVendors, vendorRules, inv
 }
 
 function CommentThread({ invoiceId, inv, currentUser, canPost }) {
-  // Seeing the conversation IS reading it: when this thread is on screen and
-  // holds unread comments, mark them read automatically. (Impersonated
+  // Seeing the conversation IS reading it — but only once it has ACTUALLY been
+  // on screen. Marking read the moment the thread mounted cleared comments on
+  // every expanded card at once (the whole Comments tab, every row you could
+  // act on) before anyone had scrolled to them. Now: the loaded thread must be
+  // visible, in a visible browser tab, for READ_DWELL_MS. (Impersonated
   // sessions never write, so viewing-as leaves the person's count intact.)
   const myIds = identityIdsFor(currentUser);
   const unreadHere = inv && !isReadOnly(currentUser)
     ? unreadCommentsFor(myIds, inv) : 0;
-  useEffect(() => {
-    if (unreadHere > 0) {
-      // Stamp EVERY identity, so the banner clears no matter which id the
-      // chain named or which one FixMi checks.
-      myIds.forEach(id => commentService.markRead(invoiceId, id).catch(() => {}));
-    }
-  }, [unreadHere, invoiceId]);
 
   const [items, setItems] = useState(null);
+  const rootRef = useRef(null);
+  const loaded = items !== null;
+  useEffect(() => {
+    if (!(unreadHere > 0) || !loaded) return;
+    // Stamp EVERY identity, so the banner clears no matter which id the
+    // chain named or which one FixMi checks.
+    const markAll = () =>
+      myIds.forEach(id => commentService.markRead(invoiceId, id).catch(() => {}));
+    const el = rootRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") { markAll(); return; }
+    const READ_DWELL_MS = 1500;
+    let onScreen = false, timer = null, done = false;
+    const arm = () => {
+      clearTimeout(timer);
+      if (done || !onScreen || document.hidden) return;
+      timer = setTimeout(() => {
+        if (onScreen && !document.hidden) { done = true; markAll(); }
+      }, READ_DWELL_MS);
+    };
+    const io = new IntersectionObserver(entries => {
+      const e = entries[entries.length - 1];
+      // A tall thread may never be 50% visible; ~120px of it on screen
+      // (or the whole thing, if shorter) is enough to have seen it.
+      const seenPx = e.intersectionRect ? e.intersectionRect.height : 0;
+      onScreen = e.isIntersecting &&
+        (seenPx >= Math.min(120, e.boundingClientRect.height * 0.9));
+      arm();
+    }, { threshold: [0, 0.1, 0.25, 0.5, 0.75, 1] });
+    io.observe(el);
+    document.addEventListener("visibilitychange", arm);
+    return () => {
+      clearTimeout(timer); io.disconnect();
+      document.removeEventListener("visibilitychange", arm);
+    };
+  }, [unreadHere, invoiceId, loaded]);
   const [text, setText]   = useState("");
   const [busy, setBusy]   = useState(false);
   const [err, setErr]     = useState("");
@@ -3271,7 +3308,7 @@ function CommentThread({ invoiceId, inv, currentUser, canPost }) {
   }
 
   return (
-    <div className="mt-3 border-t pt-3">
+    <div ref={rootRef} className="mt-3 border-t pt-3">
       <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
         Conversation{items && items.length ? " (" + items.length + ")" : ""}
       </p>
@@ -4656,11 +4693,40 @@ function App() {
   // on the right tab is the whole point of the link.
   useEffect(() => {
     if (!deepLink || !session) return;
-    if (deepLink === "comments") setTab("unread");
-    else if (deepLink === "pending") setTab("inbox");
+    // Approvers (DM / DO / VP) have no tabs — they get the store-tile hub — so
+    // setTab() did nothing for them and the comments link landed on the hub.
+    if (deepLink === "comments") {
+      if (isApprover) setApproverScreen("comments"); else setTab("unread");
+    } else if (deepLink === "pending") {
+      if (isApprover) setApproverScreen("hub"); else setTab("inbox");
+    }
     setDeepLink("");
     try { history.replaceState(null, "", location.pathname); } catch (e) {}
-  }, [deepLink, session]);
+  }, [deepLink, session, isApprover]);
+
+  /* The Comments list is PINNED while you're on it. Reading a conversation
+     marks it read, and the list used to be recomputed from "still unread" —
+     so cards vanished the instant they were read (often before you had
+     finished), the tab button disappeared with them, and the screen said
+     "all caught up". Now every invoice that was unread at any point while
+     you're on the Comments view stays listed until you leave it. */
+  const commentsView = tab === "unread" || approverScreen === "comments";
+  const unreadIds = useMemo(() => {
+    if (!session) return [];
+    const me = identityIdsFor(session);
+    return visible
+      .filter(i => unreadCommentsFor(me, i) > 0)
+      .sort((a, b) => (b.lastCommentAt || 0) - (a.lastCommentAt || 0))
+      .map(i => i.id);
+  }, [visible, session]);
+  const [pinnedIds, setPinnedIds] = useState([]);
+  useEffect(() => {
+    if (!commentsView) { setPinnedIds(p => (p.length ? [] : p)); return; }
+    setPinnedIds(p => {
+      const add = unreadIds.filter(id => !p.includes(id));
+      return add.length ? [...p, ...add] : p;
+    });
+  }, [commentsView, unreadIds.join(",")]);
 
   /* "Needs me" is always empty for a viewer and Settings is not theirs, so
      send them to the only tab that means anything, and open it on Paid.
@@ -4693,8 +4759,14 @@ function App() {
     .sort((a, b) => (b.inv.lastCommentAt || 0) - (a.inv.lastCommentAt || 0));
   const unreadTotal = unread.reduce((n, x) => n + x.n, 0);
 
+  // Pinned list (see commentsView above): read ones stay until you leave.
+  const pinnedInvs = pinnedIds
+    .map(id => visible.find(i => i.id === id)).filter(Boolean);
+  const commentsTabLabel = "💬 Comments" + (unreadTotal ? " (" + unreadTotal + ")" : "");
+  const showCommentsTab = unreadTotal > 0 || tab === "unread";
+
   const shown = tab === "unread"
-    ? unread.map(x => x.inv)
+    ? pinnedInvs
     : (canSeeAll
         ? (tab === "inbox" ? filtered.filter(i => canUserAct(session, i)) : filtered)
         : (tab === "inbox" ? mine : tab === "pending" ? pending : done));
@@ -4816,6 +4888,37 @@ function App() {
                          onBack={() => setApproverScreen("hub")}
                          onAct={act} onMarkPaid={markPaid} onDelete={deleteInvoice}
                          onTagRejection={tagRejection} onAddApprover={addApprover} />
+        ) : approverScreen === "comments" ? (
+          /* Every invoice with comments you haven't read, across all stores,
+             expanded — where FixMi's "read it in PayMi" link lands approvers.
+             Pinned like the finance Comments tab: read ones stay until you go back. */
+          <div>
+            <button onClick={() => setApproverScreen("hub")}
+              className="mb-3 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm hover:bg-slate-50">
+              ← All stores
+            </button>
+            <h2 className="mb-3 text-base font-semibold text-slate-900">
+              💬 Comments{unreadTotal ? " · " + unreadTotal + " unread" : ""}
+            </h2>
+            {pinnedInvs.length === 0 ? (
+              <p className="rounded-xl border border-dashed bg-white p-8 text-center text-sm text-slate-500">
+                No unread comments — you're all caught up.
+              </p>
+            ) : (
+              <div className="space-y-3">
+                <p className="rounded-xl border border-sky-200 bg-sky-50 p-3 text-sm text-sky-900">
+                  Invoices with comments you haven't read. Each is open below — a conversation
+                  counts as read once it's been on your screen for a moment.
+                </p>
+                {pinnedInvs.map(inv => (
+                  <InvoiceRow key={inv.id} inv={inv} users={dir.users} currentUser={session}
+                              now={now} onAct={act} onMarkPaid={markPaid} onDelete={deleteInvoice}
+                              onTagRejection={tagRejection} onAddApprover={addApprover}
+                              canFinance={false} autoOpen={true} />
+                ))}
+              </div>
+            )}
+          </div>
         ) : approverScreen === "hub" ? (
           <div>
             <div className="mb-3 flex items-baseline justify-between">
@@ -4840,9 +4943,10 @@ function App() {
                     : "You have " + approverHub.total + " invoice" + (approverHub.total > 1 ? "s" : "") + " to review"}
                 </span>
                 {approverHub.commentTotal > 0 && (
-                  <span className="block font-medium text-sky-700">
-                    You have {approverHub.commentTotal} comment{approverHub.commentTotal > 1 ? "s" : ""} to view
-                  </span>
+                  <button onClick={() => setApproverScreen("comments")}
+                    className="block w-full text-right font-medium text-sky-700 underline hover:text-sky-900">
+                    You have {approverHub.commentTotal} comment{approverHub.commentTotal > 1 ? "s" : ""} to view →
+                  </button>
                 )}
               </span>
             </div>
@@ -4941,11 +5045,11 @@ function App() {
           ? [["all", "All invoices (" + filtered.length + ")"]]
           : canSeeAll
           ? [["inbox", "Needs me (" + mine.length + ")"],
-             ...(unreadTotal ? [["unread", "💬 Comments (" + unreadTotal + ")"]] : []),
+             ...(showCommentsTab ? [["unread", commentsTabLabel]] : []),
              ["all",   "All invoices (" + filtered.length + ")"],
              ["settings", "Settings"]]
           : [["inbox",   "Needs me (" + mine.length + ")"],
-             ...(unreadTotal ? [["unread", "💬 Comments (" + unreadTotal + ")"]] : []),
+             ...(showCommentsTab ? [["unread", commentsTabLabel]] : []),
              ["pending", "All pending (" + pending.length + ")"],
              ["done",    "Closed (" + done.length + ")"],
              ...(session.role === "RATE_REVIEWER" ? [["paid", "💵 Paid"]] : [])]
@@ -4969,8 +5073,9 @@ function App() {
       <div className="space-y-3">
         {tab === "unread" && shown.length > 0 && (
           <p className="rounded-xl border border-sky-200 bg-sky-50 p-3 text-sm text-sky-900">
-            Invoices with comments you haven't read. Each is open below — reading the
-            conversation marks it read, and it drops off this list.
+            Invoices with comments you haven't read. Each is open below — a conversation
+            counts as read once it's been on your screen for a moment. Everything stays
+            listed until you leave this tab.
           </p>
         )}
         {tab === "all" && filters.status === "PAID" && (
